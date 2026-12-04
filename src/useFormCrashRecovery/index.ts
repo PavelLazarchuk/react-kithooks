@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { idbDelete, idbGet, idbPut, idbSupported, idbSweepExpired } from './idb';
-import { omitPaths, stripNonCloneable } from './paths';
+import { isSensitiveField, omitPaths, omitSensitive, stripNonCloneable } from './paths';
 import { errorName } from '../internal/errorName';
 import { isDev } from '../internal/isDev';
 
@@ -10,6 +10,7 @@ export interface UseFormCrashRecoveryOptions {
     debounceMs?: number;
     ttlMs?: number;
     exclude?: string[];
+    sensitive?: boolean | ((field: string) => boolean);
     version?: number;
     conflictStrategy?: 'last-write-wins' | 'first-tab-wins';
     onConflict?: (info: { otherTabSavedAt: number }) => void;
@@ -92,6 +93,7 @@ interface PendingWrite<T> {
     fullKey: string;
     value: T;
     exclude: string[];
+    sensitive: false | ((field: string) => boolean);
     ttlMs: number;
     version: number;
     debugKey: string;
@@ -125,6 +127,7 @@ export function useFormCrashRecovery<T extends Record<string, unknown>>(
     const restoringRef = useRef(false);
     const persistDisabledRef = useRef(false);
     const hasWrittenRef = useRef(false);
+    const warnedSensitiveRef = useRef(false);
     const channelRef = useRef<{ key: string; channel: BroadcastChannel } | null>(null);
 
     const cancelTimer = useCallback(() => {
@@ -158,17 +161,36 @@ export function useFormCrashRecovery<T extends Record<string, unknown>>(
 
         const channelEntry = channelRef.current;
 
-        const record: DraftRecord<T> = {
-            data: omitPaths(pending.value, pending.exclude),
-            savedAt: Date.now(),
-            ttlMs: pending.ttlMs,
-            version: pending.version,
-            tabId: ensureTabId(),
-        };
-
         setStatus('saving');
 
         try {
+            const kept = omitPaths(pending.value, pending.exclude);
+            const { cleaned: data, dropped: secrets } =
+                pending.sensitive === false
+                    ? { cleaned: kept, dropped: [] }
+                    : omitSensitive(kept, pending.sensitive);
+
+            if (
+                isDev &&
+                secrets.length > 0 &&
+                pending.sensitive === isSensitiveField &&
+                !warnedSensitiveRef.current
+            ) {
+                warnedSensitiveRef.current = true;
+                console.warn(
+                    `[react-kithooks] useFormCrashRecovery("${pending.debugKey}"): not saving sensitive ` +
+                        `fields: ${secrets.join(', ')}. Add them to options.exclude, or pass sensitive: false.`
+                );
+            }
+
+            const record: DraftRecord<T> = {
+                data,
+                savedAt: Date.now(),
+                ttlMs: pending.ttlMs,
+                version: pending.version,
+                tabId: ensureTabId(),
+            };
+
             try {
                 await idbPut(pending.fullKey, record);
             } catch (err) {
@@ -323,6 +345,12 @@ export function useFormCrashRecovery<T extends Record<string, unknown>>(
             fullKey,
             value,
             exclude: opts.exclude ?? [],
+            sensitive:
+                opts.sensitive === false
+                    ? false
+                    : typeof opts.sensitive === 'function'
+                      ? opts.sensitive
+                      : isSensitiveField,
             ttlMs: opts.ttlMs ?? DEFAULT_TTL_MS,
             version: opts.version ?? 1,
             debugKey: opts.key,

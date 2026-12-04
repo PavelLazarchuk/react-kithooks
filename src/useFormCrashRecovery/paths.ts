@@ -1,3 +1,80 @@
+const SENSITIVE =
+    /(?:^| )(?:pass(?:word|wd|code)|pwd|cvv|cvc|csc|pin|otp|secret|token|ssn|iban|(?:card|cc) ?(?:no|num|number))(?= |$)/;
+
+/**
+ * Whether a field name looks like a credential or payment secret. Matched by whole words of the
+ * name (`confirmPassword`, `access_token`, `card-number`), so `shipping` or `passport` do not trip it.
+ */
+export function isSensitiveField(name: string): boolean {
+    return SENSITIVE.test(
+        name
+            .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+            .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+            .replace(/([a-zA-Z])([0-9])/g, '$1 $2')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, ' ')
+    );
+}
+
+export function omitSensitive<T>(
+    value: T,
+    isSensitive: (name: string) => boolean
+): { cleaned: T; dropped: string[] } {
+    const dropped: string[] = [];
+    const cleanedByInput = new WeakMap<object, unknown>();
+
+    const walk = (input: unknown, path: string): unknown => {
+        if (input === null || typeof input !== 'object') return input;
+
+        if (cleanedByInput.has(input)) return cleanedByInput.get(input);
+
+        if (Array.isArray(input)) {
+            const out: unknown[] = [];
+            cleanedByInput.set(input, out);
+
+            input.forEach((item, i) => {
+                out[i] = walk(item, `${path}${i}.`);
+            });
+
+            return out;
+        }
+
+        if (input instanceof Map) {
+            const out = new Map<unknown, unknown>();
+            cleanedByInput.set(input, out);
+
+            for (const [key, item] of input) {
+                if (typeof key === 'string' && isSensitive(key)) dropped.push(path + key);
+                else out.set(key, walk(item, `${path}${String(key)}.`));
+            }
+
+            return out;
+        }
+
+        if (!isPlainObject(input)) return input;
+
+        const out: Record<string, unknown> = {};
+        cleanedByInput.set(input, out);
+
+        for (const [key, item] of Object.entries(input)) {
+            if (isSensitive(key)) {
+                dropped.push(path + key);
+            } else {
+                Object.defineProperty(out, key, {
+                    value: walk(item, `${path}${key}.`),
+                    enumerable: true,
+                    writable: true,
+                    configurable: true,
+                });
+            }
+        }
+
+        return out;
+    };
+
+    return { cleaned: walk(value, '') as T, dropped };
+}
+
 export function omitPaths<T>(value: T, paths: readonly string[]): T {
     let result = value;
 

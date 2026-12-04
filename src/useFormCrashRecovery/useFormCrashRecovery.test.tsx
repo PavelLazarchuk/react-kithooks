@@ -31,7 +31,13 @@ vi.mock('./idb', async importOriginal => {
         },
     };
 });
-import { deepMergeDefined, omitPaths, stripNonCloneable } from './paths';
+import {
+    deepMergeDefined,
+    isSensitiveField,
+    omitPaths,
+    omitSensitive,
+    stripNonCloneable,
+} from './paths';
 
 const KEY = 'test-form';
 const FULL_KEY = `rk:${KEY}`;
@@ -147,6 +153,75 @@ describe('paths helpers', () => {
     });
 });
 
+describe('sensitive field detection', () => {
+    it('flags credential and payment field names by whole word', () => {
+        for (const name of [
+            'password',
+            'confirmPassword',
+            'new_password',
+            'cvv',
+            'cardNumber',
+            'card-number',
+            'cardnumber',
+            'ccNumber',
+            'accessToken',
+            'refresh_token',
+            'otp',
+            'pinCode',
+            'apiSecret',
+            'APIToken',
+            'PINCode',
+            'SSNLast4',
+            'cvv2',
+        ]) {
+            expect(isSensitiveField(name), name).toBe(true);
+        }
+    });
+
+    it('leaves ordinary field names alone', () => {
+        for (const name of [
+            'shipping',
+            'passport',
+            'boardingPass',
+            'pass',
+            'spinner',
+            'opinion',
+            'cardholder',
+            'title',
+            'email',
+        ]) {
+            expect(isSensitiveField(name), name).toBe(false);
+        }
+    });
+
+    it('omitSensitive drops matching keys at any depth and names them', () => {
+        const { cleaned, dropped } = omitSensitive(
+            { title: 't', payment: { cvv: '123', name: 'P' }, users: [{ password: 'x', id: 1 }] },
+            isSensitiveField
+        );
+        expect(cleaned).toEqual({ title: 't', payment: { name: 'P' }, users: [{ id: 1 }] });
+        expect(dropped).toEqual(['payment.cvv', 'users.0.password']);
+    });
+
+    it('omitSensitive survives cycles and walks Map entries', () => {
+        const node: Record<string, unknown> = { id: 1, token: 't' };
+        node.self = node;
+        const { cleaned, dropped } = omitSensitive(
+            {
+                node,
+                extra: new Map<string, unknown>([
+                    ['cvv', '1'],
+                    ['name', 'P'],
+                ]),
+            },
+            isSensitiveField
+        );
+        expect(dropped).toEqual(['node.token', 'extra.cvv']);
+        expect((cleaned.node as any).self).toBe(cleaned.node);
+        expect([...cleaned.extra]).toEqual([['name', 'P']]);
+    });
+});
+
 describe('useFormCrashRecovery', () => {
     beforeEach(() => {
         (globalThis as any).indexedDB = new IDBFactory();
@@ -200,6 +275,59 @@ describe('useFormCrashRecovery', () => {
         const rec = await idbGet<any>(FULL_KEY);
         expect(rec.data.card.number).toBeUndefined();
         expect(rec.data.card.name).toBe('P L');
+    });
+
+    it('never writes password, card or token fields by default, and warns once in development', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const { result, rerender } = renderRecovery({ title: '' });
+        await waitFor(() => expect(result.current.status).toBe('idle'));
+
+        rerender({
+            value: {
+                title: 'pay',
+                password: 'hunter2',
+                card: { cvv: '123', name: 'P L' },
+            } as Draft,
+        });
+        await waitFor(() => expect(result.current.status).toBe('saved'));
+
+        const rec = await idbGet<any>(FULL_KEY);
+        expect(rec.data).toEqual({ title: 'pay', card: { name: 'P L' } });
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(String(warn.mock.calls[0]![0])).toContain('password, card.cvv');
+
+        rerender({
+            value: {
+                title: 'pay 2',
+                password: 'hunter3',
+                card: { cvv: '123', name: 'P L' },
+            } as Draft,
+        });
+        await waitFor(async () => expect((await idbGet<any>(FULL_KEY)).data.title).toBe('pay 2'));
+        expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it('stores sensitive-looking fields when sensitive is false', async () => {
+        const { result, rerender } = renderRecovery({ title: '' }, { sensitive: false });
+        await waitFor(() => expect(result.current.status).toBe('idle'));
+
+        rerender({ value: { title: 'x', token: 'not-a-secret' } });
+        await waitFor(() => expect(result.current.status).toBe('saved'));
+
+        expect((await idbGet<any>(FULL_KEY)).data.token).toBe('not-a-secret');
+    });
+
+    it('accepts a custom detector', async () => {
+        const { result, rerender } = renderRecovery(
+            { title: '' },
+            { sensitive: field => field === 'title' }
+        );
+        await waitFor(() => expect(result.current.status).toBe('idle'));
+
+        rerender({ value: { title: 'x', password: 'kept' } });
+        await waitFor(() => expect(result.current.status).toBe('saved'));
+
+        expect((await idbGet<any>(FULL_KEY)).data).toEqual({ password: 'kept' });
     });
 
     it('offers a stored draft via recovered and consumes it via restore()', async () => {

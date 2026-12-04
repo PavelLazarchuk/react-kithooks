@@ -66,16 +66,17 @@ function useFormCrashRecovery<T extends Record<string, unknown>>(
 
 ### Options
 
-| Option             | Type                                          | Default             | Description                                                                         |
-| ------------------ | --------------------------------------------- | ------------------- | ----------------------------------------------------------------------------------- |
-| `key`              | `string`                                      | — (required)        | Draft identity. Namespace it per entity (`invoice:42`) so two forms can't collide.  |
-| `debounceMs`       | `number`                                      | `500`               | Quiet period before a write.                                                        |
-| `ttlMs`            | `number`                                      | `86400000` (24h)    | How long a draft stays restorable. Expired drafts are deleted on read.              |
-| `exclude`          | `string[]`                                    | `[]`                | Dot-paths never written to disk: `['cardNumber', 'payment.cvv', 'items.0.secret']`. |
-| `version`          | `number`                                      | `1`                 | Schema version. A stored draft with a different version is discarded, not restored. |
-| `conflictStrategy` | `'last-write-wins' \| 'first-tab-wins'`       | `'last-write-wins'` | What happens when another tab writes the same key.                                  |
-| `onConflict`       | `(info: { otherTabSavedAt: number }) => void` | —                   | Notified when another tab writes this draft.                                        |
-| `disabled`         | `boolean`                                     | `false`             | Turn persistence and recovery off entirely.                                         |
+| Option             | Type                                          | Default             | Description                                                                                                            |
+| ------------------ | --------------------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `key`              | `string`                                      | — (required)        | Draft identity. Namespace it per entity (`invoice:42`) so two forms can't collide.                                     |
+| `debounceMs`       | `number`                                      | `500`               | Quiet period before a write.                                                                                           |
+| `ttlMs`            | `number`                                      | `86400000` (24h)    | How long a draft stays restorable. Expired drafts are deleted on read.                                                 |
+| `exclude`          | `string[]`                                    | `[]`                | Dot-paths never written to disk: `['cardNumber', 'payment.cvv', 'items.0.secret']`.                                    |
+| `sensitive`        | `boolean \| (field: string) => boolean`       | `true`              | Drop fields whose name looks like a secret, at any depth. `false` stores them; a function replaces the built-in check. |
+| `version`          | `number`                                      | `1`                 | Schema version. A stored draft with a different version is discarded, not restored.                                    |
+| `conflictStrategy` | `'last-write-wins' \| 'first-tab-wins'`       | `'last-write-wins'` | What happens when another tab writes the same key.                                                                     |
+| `onConflict`       | `(info: { otherTabSavedAt: number }) => void` | —                   | Notified when another tab writes this draft.                                                                           |
+| `disabled`         | `boolean`                                     | `false`             | Turn persistence and recovery off entirely.                                                                            |
 
 ### Returns
 
@@ -94,6 +95,7 @@ function useFormCrashRecovery<T extends Record<string, unknown>>(
 - **Nothing is restored without you.** `recovered` is data plus a timestamp; applying it is your call, which is what makes "Restore draft?" UI possible at all.
 - Writes are flushed on `visibilitychange` → hidden, on `pagehide`, on unmount, and on a `key` change — the paths a crash or close actually takes. The in-flight write is captured with the key it was scheduled for, so changing `key` mid-debounce can't write the new form's values under the old key.
 - **`exclude` paths never reach disk**, not even briefly — they're stripped before the record is built. Use it for card numbers, CVVs, passwords, tokens.
+- **Secrets are left out by default.** Drafts sit on disk unencrypted for up to `ttlMs`, shared computers included, so any field whose name reads as a credential or payment secret is dropped before the write, at any depth: `password`, `passcode`, `pin`, `otp`, `cvv`/`cvc`, `cardNumber`/`ccNumber`, `token`, `secret`, `ssn`, `iban`. Names are split into words (`confirmPassword`, `access_token`, `card-number`), so `shipping`, `passport` or `boardingPass` are kept. A bare `pin` is treated as a PIN, which also catches a field that holds a postal PIN code — pass your own `sensitive` function if your form has one. In development the first draft that loses such a field logs a `console.warn` naming it; list it in `exclude` to make that explicit, or pass `sensitive: false` (or your own `(field) => boolean`) if the field is safe to store.
 - If a value can't be structured-cloned, the write retries with the offending fields dropped and, in development, logs a `console.warn` naming them — exclude them explicitly to silence it. The warning is addressed to whoever wrote the form, so it is dropped from production builds.
 - On `QuotaExceededError` persistence stops for the rest of the session rather than throwing on every keystroke; `status` goes `'error'`.
 - **Conflicts**: `'last-write-wins'` just calls `onConflict` and keeps saving. `'first-tab-wins'` additionally stops _this_ tab from persisting if another tab wrote first and this one hasn't written yet.
